@@ -50,6 +50,8 @@ install -Dm644 vendor/systemd/system/omamobile-lynx-display.service \
   "$destination/usr/lib/systemd/system/omamobile-lynx-display.service"
 ln -sfn ../omamobile-lynx-display.service \
   "$destination/usr/lib/systemd/system/multi-user.target.wants/omamobile-lynx-display.service"
+install -Dm644 vendor/shell-env.d/70-lynx.conf \
+  "$destination/usr/lib/omamobile/shell-env.d/70-lynx.conf"
 install -Dm644 device.conf \
   "$destination/usr/share/omamobile/device.conf"
 install -Dm644 etc/omamobile-mirrorlist \
