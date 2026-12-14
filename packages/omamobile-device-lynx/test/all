@@ -163,6 +163,9 @@ grep -q '^HandlePowerKeyLongPress=ignore$' "$power" \
   || fail "the long press stays the PMIC reset"
 grep -qx 'MemorySleepMode=s2idle' "$tmp/root/usr/lib/systemd/sleep.conf.d/10-omamobile.conf" \
   || fail "sleep is s2idle: gs201's deep sleep never wakes"
+rule="$tmp/root/usr/lib/tmpfiles.d/omamobile-lynx-sleep.conf"
+[[ $(grep -v '^#' "$rule") == 'w /sys/power/mem_sleep - - - - s2idle' ]] \
+  || fail "direct mem requests default to s2idle after boot"
 grep -q '^PACKAGE=omamobile-device-lynx$' "$tmp/root/usr/share/omamobile/device.conf" \
   || fail "the installed descriptor is lynx"
 grep -q 'DRIVERS=="hci_uart_qca"' "$tmp/root/usr/lib/udev/rules.d/80-omamobile-bt-addr.rules" \
