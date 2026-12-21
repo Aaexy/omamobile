@@ -78,6 +78,8 @@ amplifiers, same microphone list.
    (`V/etc/init/hw/init.pantah.rc:32-33`). Effect: `omamobile-speaker-protection
    start` stops at its calibration check and leaves both amplifiers muted (its
    design: never unprotected). Microphones do not need it (stage P4).
+   A second Pixel 7 does have it: there `omamobile-speaker-protection` reads
+   both records from persist and runs on them ([NOTES](NOTES.md#2026-12-20-aoc-speakers-microphones-sensors-and-auto-sleep-on-a-second-pixel-7)).
 
 Not checked: whether the Pixel 7's speakers and tunings behave like the 7 Pro's
 at the same levels (different phone body and speaker modules; only the stock
