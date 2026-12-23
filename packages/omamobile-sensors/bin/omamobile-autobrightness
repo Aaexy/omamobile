@@ -1,0 +1,640 @@
+#!/usr/bin/python3
+# SPDX-License-Identifier: Apache-2.0
+# Written anew in Python after the Android Open Source Project's automatic brightness (Apache-2.0, Copyright (C) The
+# Android Open Source Project), and changed: see below for what is ours.
+"""omamobile-autobrightness: the screen's brightness follows the room, as on Android.
+
+Reads the room's light from the sensor proxy (net.hadess.SensorProxy) while
+the screen is on and moves the backlight the way Android's automatic
+brightness does (AutomaticBrightnessController, BrightnessMappingStrategy and
+RampAnimator in the Android Open Source Project, Apache-2.0):
+
+- a new light counts only when it is clearly different (at 100 lux: from 174,
+  or down to 63), has lasted 1 s (brighter) or 4 s (darker), and the
+  weighted average of the last 5 s agrees;
+- the screen then changes only for a level at least 10 % up or 20 % down;
+- it gets there slowly: 2 s at most to brighten, longer to darken. Only the
+  first level after the screen turns on is reached quickly;
+- a change made by hand (the slider, the keys) bends the curve around that
+  light. It is forgotten once the screen has been off for 5 minutes and the
+  light is no longer about the same.
+
+The numbers are the ones Android uses on the Pixel 8 Pro, published in
+device/google/shusky and in the phone's display configuration (Apache-2.0).
+KEY=VALUE lines in /usr/share/omamobile/autobrightness.conf (the device's) or
+/etc/omamobile/autobrightness.conf (the owner's, read last) change them; the
+keys are those of DEFAULTS below.
+
+Not from Android: the first light is looked at again when the screen was very
+bright (SETTLE), the level is left alone while Power turns the screen off, and
+everything about the devices (D-Bus, logind, /sys).
+
+With the screen off, or on the always-on display, which sets its own level
+(omamobile-aod), the sensor is released.
+Turned off with: omarchy toggle omamobile-autobrightness-off
+"""
+import collections
+import glob
+import math
+import os
+import subprocess
+import sys
+import time
+
+DEFAULTS = {
+    # the room's light in lux, and the panel's in nits for it
+    'LUX': '0 1 2 3 4 8 12 15 20 33 55 90 148 245 403 665 1097 1808 3000 6000 9000 10000 14000 20000 25000 31000 '
+           '51000 81000',
+    'NITS': '5.139 9.962 18.348 21.551 24.017 32.5 46 53.269 54.615 58.115 62.139 67.131 79.676 98.047 125.122 '
+            '161.688 208.489 264.822 328.587 627.432 826.858 867.856 1041.397 1227.526 1331.289 1414.576 1553.228 '
+            '1614.01',
+    # Android's brightness setting, 0 to 1, and the panel's nits for it
+    'SETTING': '0 0.63 1',
+    'SETTING_NITS': '2 1000 1600',
+    # the backlight's maximum in nits, and its curve: nits = PANEL_NITS * (level / max) ^ PANEL_GAMMA
+    'PANEL_NITS': '1000',
+    'PANEL_GAMMA': '2.2',
+    # how different a light must be to count, in percent, from each light on (lux)
+    'LIGHT_FROM': '0 2 3 4 5 6 7 8 9 10 20 30 40 50 60 70 80 90 100 200 300 400 500 1000 2000 3000 4000',
+    'LIGHT_UP': '518.6 433.3 366.6 299.9 275.9 251.9 227.9 203.9 179.9 79.9 52.7 49.9 47 51.7 56.5 61.2 66 70.8 '
+                '74.2 63.6 58.2 54.9 36.9 29.4 26.9 22 22',
+    'LIGHT_DOWN': '52.5 68.3 66.6 65 64 63 62 61 60 50 50 44 38.5 38.2 37.9 37.6 37.3 37.1 36.7 38.7 39.7 40.3 38 '
+                  '34.5 33.3 28.3 28.3',
+    'LIGHT_UP_MIN': '10',        # lux, at least
+    # how different the setting must be for the screen to change, in percent
+    'SCREEN_UP': '10',
+    'SCREEN_DOWN': '20',
+    # how long a light must last, and the two averages it is judged by (ms)
+    'BRIGHTEN_AFTER': '1000',
+    'DARKEN_AFTER': '4000',
+    'AVERAGE_LONG': '5000',
+    'AVERAGE_SHORT': '50',
+    # the pace of a change, per second on the eye's scale (HLG, 0 to 1), and the longest a brightening takes (ms)
+    'RAMP_FAST': '0.7047244',
+    'RAMP_SLOW': '0.05',
+    'RAMP_UP_MAX': '2000',
+    # a change by hand: how far it bends the curve, and when it stops being taken for granted (ms, share of the light)
+    'HAND_GAMMA': '1.05',
+    'HAND_TIMEOUT': '300000',
+    'HAND_SAME_LIGHT': '0.6',
+    # the sensor's first reading after it starts can be a stale one (ms)
+    'WARMUP': '1400',
+    # the sensor sits under the panel, whose own light disturbs it (Pixel 8 Pro, 5 lux: it read 1 to 12 with the panel at
+    # its brightest): a first reading made under a much brighter screen is made again this long after the change (ms; 0: not)
+    'SETTLE': '1500',
+}
+CONFS = ('/usr/share/omamobile/autobrightness.conf', '/etc/omamobile/autobrightness.conf')
+RUNTIME = os.environ.get('XDG_RUNTIME_DIR', '/run/user/%d' % os.getuid())
+AOD_STATE = os.path.join(RUNTIME, 'omamobile-aod')
+# omamobile-keys leaves this while Power turns the screen off: it takes the level to 0 for that and puts it back once the
+# panel is off. Neither is a wish, and a level written in between would light the lock screen up for a moment
+GOING_OFF = os.path.join(RUNTIME, 'omamobile-keys', 'going-off')
+OFF_TOGGLE = os.path.expanduser('~/.local/state/omarchy/toggles/omamobile-autobrightness-off')
+SYS = os.environ.get('OMAMOBILE_SYS', '/sys')     # tests
+FRAME_MS = 25          # a step of a change
+AGAIN_MS = 250         # when to look again if a light has lasted long enough but the averages are not there yet
+PREDICTION_MS = 100    # the last reading is taken to hold this much longer
+
+
+def log(msg):
+    print(f'omamobile-autobrightness: {msg}', file=sys.stderr, flush=True)
+
+
+def read(path, default=''):
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except OSError:
+        return default
+
+
+def clamp(x, low, high):
+    return max(low, min(high, x))
+
+
+# ---------------------------------------------------------------- settings
+
+def settings(texts=()):
+    """DEFAULTS, changed by KEY=VALUE texts, checked: {key: a number or a list of them}."""
+    raw = dict(DEFAULTS)
+    for text in texts:
+        for line in text.splitlines():
+            key, eq, value = line.partition('=')
+            if eq and key.strip() in raw:
+                raw[key.strip()] = value.strip().strip('"\'')
+    out = {}
+    for key, value in raw.items():
+        numbers = [float(x) for x in value.split()]
+        if not numbers or any(not math.isfinite(x) or x < 0 for x in numbers):
+            raise ValueError(f'{key}: numbers of 0 or more')
+        out[key] = numbers if len(DEFAULTS[key].split()) > 1 else numbers[0]
+        if not isinstance(out[key], list) and len(numbers) != 1:
+            raise ValueError(f'{key}: one number')
+    for xs, *yss in (('LUX', 'NITS'), ('SETTING', 'SETTING_NITS'), ('LIGHT_FROM', 'LIGHT_UP', 'LIGHT_DOWN')):
+        x = out[xs]
+        if len(x) < 2 or any(b <= a for a, b in zip(x, x[1:])):
+            raise ValueError(f'{xs}: two numbers or more, rising')
+        for ys in yss:
+            if len(out[ys]) != len(x):
+                raise ValueError(f'{ys}: as many numbers as {xs}')
+    for ys in ('NITS', 'SETTING_NITS'):
+        if any(b < a for a, b in zip(out[ys], out[ys][1:])):
+            raise ValueError(f'{ys}: rising')
+    for key in ('PANEL_NITS', 'PANEL_GAMMA', 'RAMP_FAST', 'RAMP_SLOW', 'AVERAGE_LONG', 'AVERAGE_SHORT', 'HAND_GAMMA'):
+        if not out[key]:
+            raise ValueError(f'{key}: more than 0')
+    return out
+
+
+# ---------------------------------------------------------------- the light
+
+class Light:
+    """The room's light, from readings that jump about: Android's ambient lux."""
+
+    def __init__(self, s):
+        self.s = s
+        self.reset()
+
+    def reset(self):
+        self.samples = collections.deque()    # (ms, lux), oldest first
+        self.lux = None
+
+    def thresholds(self, lux):
+        """(brighter from, darker from) for a light that counts now."""
+        i = max(i for i, x in enumerate(self.s['LIGHT_FROM']) if i == 0 or lux >= x)
+        return (max(lux * (1 + self.s['LIGHT_UP'][i] / 100), lux + self.s['LIGHT_UP_MIN']),
+                lux * (1 - self.s['LIGHT_DOWN'][i] / 100))
+
+    def average(self, now, horizon):
+        """The light over the last @horizon ms, the latest readings weighing most."""
+        full = self.s['AVERAGE_LONG']
+
+        def integral(x):    # of x + full: never negative over the horizon
+            return x * (x * 0.5 + full)
+
+        end, total, weights = PREDICTION_MS, 0.0, 0.0
+        for t, lux in reversed(self.samples):
+            start = max(t - now, -horizon)
+            weight = integral(end) - integral(start)
+            total, weights, end = total + lux * weight, weights + weight, start
+            if t <= now - horizon:
+                break
+        return total / weights if weights else self.samples[-1][1]
+
+    def lasting(self, now, wanted, after):
+        """When a light that is @wanted (a test) will have lasted @after ms."""
+        since = now
+        for t, lux in reversed(self.samples):
+            if not wanted(lux):
+                break
+            since = t
+        return since + after
+
+    def reading(self, now, lux):
+        self.samples.append((now, max(0.0, lux)))
+        return self.update(now)
+
+    def update(self, now):
+        """(whether the light that counts has changed, when to call again in ms or None)."""
+        if not self.samples:
+            return False, None
+        # keep the last reading from before the horizon: it held until the next one
+        while len(self.samples) > 1 and self.samples[1][0] <= now - self.s['AVERAGE_LONG']:
+            self.samples.popleft()
+        changed = False
+        if self.lux is None:
+            self.lux, changed = self.average(now, self.s['AVERAGE_SHORT']), True
+        for again in (True, False):
+            up, down = self.thresholds(self.lux)
+            brighten = self.lasting(now, lambda x: x > up, self.s['BRIGHTEN_AFTER'])
+            darken = self.lasting(now, lambda x: x < down, self.s['DARKEN_AFTER'])
+            slow, fast = (self.average(now, self.s[k]) for k in ('AVERAGE_LONG', 'AVERAGE_SHORT'))
+            if not again or not ((min(slow, fast) >= up and brighten <= now)
+                                 or (max(slow, fast) <= down and darken <= now)):
+                break
+            self.lux, changed = fast, True
+        latest = self.samples[-1][1]
+        if down <= latest <= up:
+            return changed, None      # nothing is on its way; the next reading will tell
+        due = brighten if latest > up else darken
+        return changed, due if due > now else now + AGAIN_MS
+
+
+# ---------------------------------------------------------------- the curve
+
+class Spline:
+    """A smooth curve through points, never overshooting them (monotone cubic)."""
+
+    def __init__(self, x, y):
+        d = [(y1 - y0) / (x1 - x0) for x0, x1, y0, y1 in zip(x, x[1:], y, y[1:])]
+        m = [d[0]] + [(a + b) / 2 for a, b in zip(d, d[1:])] + [d[-1]]
+        for i, slope in enumerate(d):
+            if slope == 0:
+                m[i] = m[i + 1] = 0.0
+            else:
+                h = math.hypot(m[i] / slope, m[i + 1] / slope)
+                if h > 3:
+                    m[i], m[i + 1] = m[i] * 3 / h, m[i + 1] * 3 / h
+        self.x, self.y, self.m = list(x), list(y), m
+
+    def __call__(self, v):
+        x, y, m = self.x, self.y, self.m
+        if v <= x[0]:
+            return y[0]
+        if v >= x[-1]:
+            return y[-1]
+        i = max(i for i, a in enumerate(x) if a <= v)
+        h = x[i + 1] - x[i]
+        t = (v - x[i]) / h
+        return ((y[i] * (1 + 2 * t) + h * m[i] * t) * (1 - t) ** 2
+                + (y[i + 1] * (3 - 2 * t) + h * m[i + 1] * (t - 1)) * t ** 2)
+
+
+class Curve:
+    """The setting (0 to 1, Android's scale) for a light, and the backlight's levels for a setting."""
+
+    def __init__(self, s, maximum):
+        self.s, self.max = s, maximum
+        self.to_nits = Spline(s['SETTING'], s['SETTING_NITS'])
+        self.to_setting = Spline(s['SETTING_NITS'], s['SETTING'])
+        self.plain = Spline(s['LUX'], s['NITS'])
+        self.top = self.setting(maximum)
+        self.forget()
+
+    def level(self, setting):
+        share = self.to_nits(setting) / self.s['PANEL_NITS']
+        return int(clamp(round(self.max * share ** (1 / self.s['PANEL_GAMMA'])), 1, self.max))
+
+    def setting(self, level):
+        return self.to_setting(self.s['PANEL_NITS'] * (level / self.max) ** self.s['PANEL_GAMMA'])
+
+    def forget(self):
+        self.hand = None       # (lux, setting)
+        self.curve = self.plain
+
+    def by_hand(self, lux, setting):
+        """Go through the setting chosen at this light, and stay plausible around it."""
+        now = self.to_setting(self.plain(lux))
+        if now <= 0.1 or now >= 0.9:
+            adjust = setting - now
+        elif setting <= 0 or setting >= 1:
+            adjust = -1 if setting <= 0 else 1
+        else:
+            adjust = -math.log(math.log(setting) / math.log(now)) / math.log(self.s['HAND_GAMMA']) \
+                if self.s['HAND_GAMMA'] > 1 else 0
+        gamma = self.s['HAND_GAMMA'] ** -clamp(adjust, -1, 1)
+        points = {x: self.to_setting(y) ** gamma for x, y in zip(self.s['LUX'], self.s['NITS'])}
+        points[lux] = setting
+        x = sorted(points)
+        y = [points[k] for k in x]
+        at = x.index(lux)
+
+        def ratio(a, b):       # how much the setting may differ between two lights
+            return (a + 0.25) / (b + 0.25)
+
+        for i in range(at + 1, len(x)):
+            new = clamp(y[i], y[i - 1], max(y[i - 1] * ratio(x[i], x[i - 1]), y[i - 1] + 0.004))
+            if new == y[i]:
+                break
+            y[i] = new
+        for i in range(at - 1, -1, -1):
+            new = clamp(y[i], y[i + 1] * ratio(x[i], x[i + 1]), y[i + 1])
+            if new == y[i]:
+                break
+            y[i] = new
+        self.hand = (lux, setting)
+        self.curve = Spline(x, [self.to_nits(v) for v in y])
+
+    def __call__(self, lux):
+        return clamp(self.to_setting(self.curve(lux)), 0.0, self.top)
+
+    def same_light(self, lux):
+        """Whether this is still about the light of the change by hand."""
+        anchor, share = self.hand[0], self.s['HAND_SAME_LIGHT']
+        return anchor * (1 - share) < lux <= anchor * (1 + share)
+
+
+# ---------------------------------------------------------------- the pace
+
+def to_eye(v):
+    """A setting on the scale the eye finds even (hybrid log-gamma)."""
+    v *= 12
+    return math.sqrt(v) * 0.5 if v <= 1 else 0.17883277 * math.log(v - 0.28466892) + 0.55991073
+
+
+def from_eye(v):
+    return ((v / 0.5) ** 2 if v <= 0.5 else math.exp((v - 0.55991073) / 0.17883277) + 0.28466892) / 12
+
+
+class Ramp:
+    """A change of setting under way."""
+
+    def __init__(self, s):
+        self.s = s
+        self.stop()
+
+    def stop(self):
+        self.on = False
+
+    def go(self, now, here, want, slow):
+        """Head for @want, from @here unless already moving."""
+        target, rate = to_eye(want), self.s['RAMP_SLOW' if slow else 'RAMP_FAST']
+        if not self.on:
+            self.at, self.time = to_eye(here), now
+        longest = self.s['RAMP_UP_MAX'] / 1000
+        if target > self.at and longest:
+            rate = max(rate, (target - self.at) / longest)
+        # still moving: a faster pace is taken, a slower one only for a change of direction
+        if not self.on or rate > self.rate or (self.target - self.at) * (target - self.at) <= 0:
+            self.rate = rate
+        self.target, self.want, self.on = target, want, True
+
+    def step(self, now):
+        """The setting to show now."""
+        move = self.rate * (now - self.time) / 1000
+        self.time = now
+        self.at = min(self.at + move, self.target) if self.target > self.at else max(self.at - move, self.target)
+        if self.at == self.target:
+            self.on = False
+            return self.want
+        return from_eye(self.at)
+
+
+class Brain:
+    """Everything but the devices: readings and levels in, levels out. Times in ms."""
+
+    def __init__(self, s, maximum):
+        self.s = s
+        self.light, self.curve, self.ramp = Light(s), Curve(s, maximum), Ramp(s)
+        self.shown = None      # the setting the light asks for
+        self.sent = None       # the last level set here
+        self.doubt = False     # the screen was off for long: is the change by hand still wanted?
+        self.recheck = None    # True once the first reading is to be made again, then the time for it
+
+    def screen_off(self):
+        self.recheck = None
+        self.light.reset()
+        self.ramp.stop()
+        self.shown = self.sent = None
+
+    def screen_on(self, off_for):
+        if off_for >= self.s['HAND_TIMEOUT']:
+            self.doubt = True
+
+    def reading(self, now, lux, level, anew=False):
+        if anew or self._settled(now):
+            self.light.reset()
+        return self._decide(now, level, *self.light.reading(now, lux))
+
+    def update(self, now, level):
+        if self._settled(now) and self.light.samples:
+            return self.reading(now, self.light.samples[-1][1], level, True)
+        return self._decide(now, level, *self.light.update(now))
+
+    def _settled(self, now):
+        """Once: the time has come to make the first reading again."""
+        if self.recheck in (None, True) or now < self.recheck:
+            return False
+        self.recheck = None
+        return True
+
+    def _decide(self, now, level, changed, again):
+        if changed:
+            lux = self.light.lux
+            if self.doubt and self.curve.hand and not self.curve.same_light(lux):
+                self.curve.forget()
+            self.doubt = False
+            want = self.curve(lux)
+            first = self.shown is None
+            # the very top is always reached, however small the step to it
+            if first or want != self.shown and not (
+                    self.shown * (1 - self.s['SCREEN_DOWN'] / 100) < want
+                    < min(self.shown * (1 + self.s['SCREEN_UP'] / 100), self.curve.top)):
+                self.shown = want
+                if first and self.s['SETTLE'] and level > 1.5 * self.curve.level(want):
+                    self.recheck = True
+                self.ramp.go(now, self.curve.setting(level), want, slow=not first)
+        if self.recheck not in (None, True):
+            again = self.recheck if again is None else min(again, self.recheck)
+        return again
+
+    def by_hand(self, level):
+        """@level is what the backlight has: whether someone else set it."""
+        if self.sent is None or level == self.sent or self.light.lux is None:
+            return False
+        self.ramp.stop()
+        self.curve.by_hand(self.light.lux, self.curve.setting(level))
+        self.shown, self.sent, self.doubt, self.recheck = self.curve.setting(level), level, False, None
+        return True
+
+    def step(self, now):
+        self.sent = self.curve.level(self.ramp.step(now))
+        if self.recheck is True and not self.ramp.on:
+            self.recheck = now + self.s['SETTLE']
+        return self.sent
+
+
+# ---------------------------------------------------------------- the devices
+
+def now_ms():
+    return time.monotonic() * 1000
+
+
+class Daemon:
+    NAME, PATH = 'net.hadess.SensorProxy', '/net/hadess/SensorProxy'
+
+    def __init__(self, gio, glib):
+        self.Gio, self.GLib = gio, glib
+        self.dir = next(iter(sorted(glob.glob(SYS + '/class/backlight/*'))), None)
+        if not self.dir:
+            raise SystemExit('no backlight')
+        maximum = int(read(self.dir + '/max_brightness', '0')) or 1
+        try:
+            s = settings([read(p) for p in CONFS])
+        except ValueError as e:
+            log(f'settings ignored: {e}')
+            s = settings()
+        self.s, self.brain = s, Brain(s, maximum)
+        self.proxy = None
+        self.claimed = False
+        self.off_since = None
+        self.timers = {}
+        self.logind = True
+        self.bus = gio.bus_get_sync(gio.BusType.SYSTEM)
+        gio.bus_watch_name_on_connection(self.bus, self.NAME, gio.BusNameWatcherFlags.NONE, self.appeared,
+                                         self.vanished)
+        # the always-on display coming or going, at once; the rest of what turns the screen off, every 2 s
+        self.watch = gio.File.new_for_path(AOD_STATE).monitor_file(gio.FileMonitorFlags.NONE, None)
+        self.watch.connect('changed', lambda *_: self.after('screen', 300, self.screen))
+        glib.timeout_add_seconds(2, self.tick)
+
+    def after(self, name, ms, call):
+        """Call once in @ms, instead of the call by that name still waiting."""
+        self.cancel(name)
+
+        def run():
+            self.timers.pop(name, None)
+            call()
+            return False
+        self.timers[name] = self.GLib.timeout_add(max(1, int(ms)), run)
+
+    def cancel(self, name):
+        if name in self.timers:
+            self.GLib.source_remove(self.timers.pop(name))
+
+    def appeared(self, _bus, _name, _owner):
+        self.proxy = self.Gio.DBusProxy.new_sync(self.bus, self.Gio.DBusProxyFlags.DO_NOT_AUTO_START, None, self.NAME,
+                                                 self.PATH, self.NAME, None)
+        self.proxy.connect('g-properties-changed', self.changed)
+        self.screen()
+
+    def vanished(self, _bus, _name):
+        self.proxy = None
+        self.release()
+
+    def level(self):
+        try:
+            return int(read(self.dir + '/brightness'))
+        except ValueError:
+            return None
+
+    def screen_on(self):
+        if os.path.exists(AOD_STATE) or os.path.exists(OFF_TOGGLE):
+            return False
+        try:
+            if time.time() - os.stat(GOING_OFF).st_mtime < 5:      # older: left behind
+                return False
+        except OSError:
+            pass
+        for d in glob.glob(SYS + '/class/drm/card*-DSI-*/dpms') + glob.glob(SYS + '/class/drm/card*-eDP-*/dpms'):
+            return read(d, 'On') == 'On'
+        return True
+
+    def call(self, method):
+        try:
+            self.proxy.call_sync(method, None, 0, 2000, None)
+            return True
+        except self.GLib.Error as e:
+            log(f'{method}: {e.message}')
+            return False
+
+    def tick(self):
+        self.screen()
+        if self.claimed:
+            self.check_hand()
+        return True
+
+    def screen(self):
+        on = self.screen_on()
+        if on and self.proxy and not self.claimed:
+            self.claimed = self.call('ClaimLight')
+            if self.claimed:
+                if self.off_since is not None:
+                    self.brain.screen_on((time.clock_gettime(time.CLOCK_BOOTTIME) - self.off_since) * 1000)
+                self.off_since = None
+                self.warm = False
+                self.after('warm', self.s['WARMUP'], self.warmed)
+        elif not on and self.claimed:
+            self.call('ReleaseLight')
+            self.release()
+
+    def release(self):
+        for name in ('warm', 'light', 'ramp'):
+            self.cancel(name)
+        if self.claimed:
+            self.off_since = time.clock_gettime(time.CLOCK_BOOTTIME)
+        self.claimed = False
+        self.brain.screen_off()
+
+    def warmed(self):
+        """The first light: a light that does not change is not announced."""
+        self.warm = True
+        v = self.proxy.get_cached_property('LightLevel') if self.proxy else None
+        if v is not None and v.unpack() >= 0:
+            self.reading(v.unpack())
+
+    def changed(self, _proxy, props, _invalid):
+        lux = props.unpack().get('LightLevel', -1)
+        if lux >= 0 and self.claimed and self.warm:
+            self.reading(lux)
+
+    def reading(self, lux):
+        level = self.lit()
+        if level:
+            self.follow(self.brain.reading(now_ms(), lux, level))
+
+    def look_again(self):
+        level = self.lit()
+        if level:
+            self.follow(self.brain.update(now_ms(), level))
+
+    def follow(self, again):
+        self.cancel('light')
+        if again is not None:
+            self.after('light', again - now_ms(), self.look_again)
+        if self.brain.ramp.on and 'ramp' not in self.timers:
+            log(f'{self.brain.light.lux:.1f} lux: to level {self.brain.curve.level(self.brain.shown)}')
+            self.after('ramp', 1, self.ramp_step)
+
+    def lit(self):
+        """The backlight's level, or None when it is not ours to change now: the screen is off or on its way there."""
+        if self.screen_on():
+            return self.check_hand()
+        self.screen()
+        return None
+
+    def check_hand(self):
+        """The backlight's level; one that was set by hand is learned on the way. 0 is the panel being turned off."""
+        level = self.level()
+        if not level:
+            self.cancel('light')
+            self.cancel('ramp')
+            self.brain.screen_off()
+            return None
+        if self.brain.by_hand(level):
+            self.cancel('ramp')
+            log(f'set by hand to {level} at {self.brain.light.lux:.1f} lux')
+        return level
+
+    def ramp_step(self):
+        level = self.lit()
+        if not level or not self.brain.ramp.on:
+            self.brain.ramp.stop()
+            return
+        new = self.brain.step(now_ms())
+        if new != level and not self.set_level(new):
+            self.brain.ramp.stop()
+            self.brain.sent = None
+            return
+        if self.brain.ramp.on:
+            self.after('ramp', FRAME_MS, self.ramp_step)
+        elif self.brain.recheck:
+            self.after('light', self.s['SETTLE'], self.look_again)
+
+    def set_level(self, level):
+        """Through logind, as brightnessctl does, without a process for each step."""
+        if self.logind:
+            try:
+                self.bus.call_sync('org.freedesktop.login1', '/org/freedesktop/login1/session/auto',
+                                   'org.freedesktop.login1.Session', 'SetBrightness',
+                                   self.GLib.Variant('(ssu)', ('backlight', os.path.basename(self.dir), level)),
+                                   None, 0, 1000, None)
+                return True
+            except self.GLib.Error as e:
+                self.logind = False
+                log(f'logind: {e.message}; brightnessctl from now on')
+        try:
+            return subprocess.run(['brightnessctl', '-q', '-c', 'backlight', 'set', str(level)],
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+        except OSError:
+            return False
+
+
+def main():
+    from gi.repository import Gio, GLib
+    Daemon(Gio, GLib)
+    GLib.MainLoop().run()
+
+
+if __name__ == '__main__':
+    main()
