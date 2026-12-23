@@ -60,25 +60,30 @@ backlight_now() { brightnessctl -c backlight -m get 2>/dev/null | grep -xE '[0-9
 backlight_set() { brightnessctl -c backlight -q set "$1" >/dev/null 2>&1; }
 
 # The user's own backlight value, noted once: a note left by a phone that was
-# turned off meanwhile is the right one.
+# turned off meanwhile is the right one. Never 0: that is the power key's, which
+# darkens the panel before it turns the display off and puts the value back after.
 backlight_keep() {
   local now
-  [[ ! -s $backlight ]] || return 0
-  now=$(backlight_now) && mkdir -p "${backlight%/*}" && echo "$now" >"$backlight"
+  [[ ! -s $backlight || $(<"$backlight") == 0 ]] || return 0
+  now=$(backlight_now) && ((now > 0)) && mkdir -p "${backlight%/*}" && echo "$now" >"$backlight"
 }
 
 backlight_back() {
   local own
   [[ -s $backlight ]] || return 0
   own=$(<"$backlight")
-  [[ ! $own =~ ^[0-9]+$ ]] || backlight_set "$own" || return 0
+  [[ ! $own =~ ^[1-9][0-9]*$ ]] || backlight_set "$own" || return 0
   rm -f "$backlight"
 }
 
-# Prints the text's percentage.
+# Prints the text's percentage. Lets go of the lock during the reading, which
+# takes seconds, so that a wake doesn't wait for it.
 fit_light() {
   local level text low want
+  flock -u 9
   read -r level text < <(light)
+  flock 9
+  [[ -e $state ]] || return 0
   low=$(conf_number LOW_POWER_BACKLIGHT)
   if [[ -n $low ]] && backlight_keep; then
     want=$(<"$backlight")
@@ -112,7 +117,7 @@ usable() {
 enter() {
   local p lp now
   if [[ -e $state ]]; then   # already on: only make sure the lock shows it
-    [[ $(omarchy-shell lock aod 2>/dev/null) == ok ]] && check >/dev/null
+    [[ $(omarchy-shell lock aod 2>/dev/null) == ok ]] && keep_mode
     return
   fi
   usable || return 1
@@ -129,25 +134,35 @@ enter() {
     rm -f "$state"
     return 1
   fi
-  # at a session's start another script may still be setting the display up
-  sleep 0.6; check >/dev/null
+  # At a session's start another script may still be setting the display up. The
+  # light is left to the lock's first check, a few seconds on (LockAod).
+  flock -u 9; sleep 0.6; flock 9
+  keep_mode
+  return 0
 }
 
 # The rate the panel runs at, rounded, against the low-power one.
-check() {
+keep_mode() {
   local p lp
   [[ -e $state ]] || return 0
   p=$(panel) && lp=$(low_power_mode "$p") || return 1
   [[ $(jq -r '.refreshRate | round' <<<"$p") == "$(low_power_hz)" ]] || set_mode "$p" "$lp"
-  fit_light
 }
 
+check() {
+  [[ -e $state ]] || return 0
+  keep_mode && fit_light
+}
+
+# The mode from before, on the panel as it is now: it may have been turned
+# (auto-rotate) since.
 leave() {
-  local s
+  local s p
   [[ -e $state ]] || return 0
   s=$(cat "$state"); rm -f "$state"
   backlight_back
-  set_mode "$s" "$(jq -r .mode <<<"$s")"
+  p=$(panel); [[ -n $p ]] || p=$s
+  set_mode "$p" "$(jq -r .mode <<<"$s")"
 }
 
 exec 9>"$state.lock"
