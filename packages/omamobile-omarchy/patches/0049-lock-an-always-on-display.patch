@@ -1,0 +1,252 @@
+# Lock: an always-on display. Where the device package names a low-power
+# panel mode (omamobile-aod, omamobile-shell) and its toggle is on, turning a
+# securely locked display off shows LockAod in that mode instead: the time,
+# date, battery and notifications on black, one frame a minute. Everything
+# that turns the display on or off goes through omarchy-brightness-display,
+# so the power key, the lock's own timer and the idle timer all follow.
+#
+# Against Omarchy 4.5.0 with patches 0001 to 0048.
+
+diff --git i/bin/omarchy-brightness-display w/bin/omarchy-brightness-display
+index 3c754bb..3cbfeca 100755
+--- i/bin/omarchy-brightness-display
++++ w/bin/omarchy-brightness-display
+@@ -96,10 +96,13 @@ panel_power() {
+ step="$1"
+ 
+ if [[ $step == "off" ]]; then
++  # A phone's always-on display instead, where it has one and it is turned on.
++  if omarchy-cmd-present omamobile-aod && omamobile-aod enter; then exit 0; fi
+   hyprctl dispatch 'hl.dsp.dpms({ action = "disable" })' >/dev/null 2>&1
+   panel_power 4
+   exit 0
+ elif [[ $step == "on" ]]; then
++  ! omarchy-cmd-present omamobile-aod || omamobile-aod leave
+   # Before the check below: Hyprland can show a lit display whose panel is off.
+   panel_power 0
+   # Skip the dispatch when every active display is already lit: a redundant
+diff --git i/shell/plugins/lock/LockAod.qml w/shell/plugins/lock/LockAod.qml
+new file mode 100644
+index 0000000..b9fb5e5
+--- /dev/null
++++ w/shell/plugins/lock/LockAod.qml
+@@ -0,0 +1,133 @@
++import QtQuick
++import Quickshell
++import Quickshell.Io
++import qs.Commons
++import qs.Commons as Commons
++import "LockGlance.js" as Glance
++
++// The always-on display: what the lock shows while the panel runs in its
++// low-power mode (omamobile-aod) instead of being off. Black, so an OLED lights
++// only the text; one frame a minute, when the clock changes, and nothing that
++// animates. The text moves a little every minute against burn-in. Touches do
++// nothing here: the double tap (omamobile-doubletap) or the power key wakes.
++Rectangle {
++  id: aod
++
++  // LockGlance: the clock format, the notification cards and the weather line
++  property var glance: null
++
++  readonly property int minute: clock.date.getMinutes()
++  readonly property var cards: glance && glance.cards ? glance.cards : []
++  readonly property string notificationText: {
++    if (cards.length === 0) return ""
++    var names = []
++    for (var i = 0; i < cards.length; i++)
++      if (cards[i].app && names.indexOf(cards[i].app) < 0) names.push(cards[i].app)
++    return "󰂚 " + cards.length + (names.length > 0 ? "  " + names.slice(0, 2).join(", ") + (names.length > 2 ? "…" : "") : "")
++  }
++
++  color: "black"
++
++  SystemClock {
++    id: clock
++    objectName: "lockAodClock"
++    precision: SystemClock.Minutes
++  }
++  onMinuteChanged: {
++    if (glance) glance.refresh()
++    if (!keepMode.running) keepMode.running = true
++  }
++
++  // something else may have set the display's mode meanwhile (a config reload);
++  // the answer is how strongly to draw the text in the light of the room
++  property int strength: 55
++  Process {
++    id: keepMode
++    command: ["omamobile-aod", "check"]
++    stdout: StdioCollector {
++      onStreamFinished: {
++        var percent = parseInt(text)
++        if (percent >= 10 && percent <= 100) aod.strength = percent
++      }
++    }
++  }
++  Timer { interval: 4000; running: true; onTriggered: if (!keepMode.running) keepMode.running = true }
++
++  MouseArea { anchors.fill: parent }
++
++  Column {
++    objectName: "lockAodText"
++    anchors.horizontalCenter: parent.horizontalCenter
++    anchors.horizontalCenterOffset: ((aod.minute * 7) % 11 - 5) * Style.space(3)
++    y: Math.round(parent.height * 0.16) + ((aod.minute * 5) % 13) * Style.space(6)
++    width: Math.min(Style.space(380), parent.width - Style.space(64))
++    spacing: 0
++    opacity: aod.strength / 100
++
++    Text {
++      objectName: "lockAodTime"
++      width: parent.width
++      horizontalAlignment: Text.AlignHCenter
++      textFormat: Text.PlainText
++      text: Glance.glanceTime(clock.date, !!aod.glance && aod.glance.twelveHour)
++      color: "white"
++      font.family: Style.font.family
++      font.weight: Font.Light
++      font.pixelSize: Math.round(Style.font.displayLarge * 3.2)
++      fontSizeMode: Text.HorizontalFit
++      minimumPixelSize: Style.font.display
++    }
++
++    Text {
++      objectName: "lockAodDate"
++      width: parent.width
++      topPadding: Style.space(10)
++      horizontalAlignment: Text.AlignHCenter
++      textFormat: Text.PlainText
++      text: Qt.formatDate(clock.date, "dddd, MMMM d")
++      color: "white"
++      font.family: Style.font.family
++      font.pixelSize: Style.font.heading
++      elide: Text.ElideRight
++    }
++
++    Text {
++      objectName: "lockAodWeather"
++      width: parent.width
++      topPadding: Style.space(6)
++      visible: text.length > 0
++      horizontalAlignment: Text.AlignHCenter
++      textFormat: Text.PlainText
++      text: aod.glance ? aod.glance.weatherText : ""
++      color: "#b0b0b0"
++      font.family: Style.font.family
++      font.pixelSize: Style.font.title
++      elide: Text.ElideRight
++    }
++
++    Item { width: 1; height: Style.space(28) }
++
++    // not lit: it reads the battery when told to (once a minute), not every 15 s
++    LockBattery {
++      objectName: "lockAodBattery"
++      anchors.horizontalCenter: parent.horizontalCenter
++      lit: false
++      wakeSerial: aod.minute
++      Component.onCompleted: refresh()
++    }
++
++    Text {
++      objectName: "lockAodNotifications"
++      width: parent.width
++      topPadding: Style.space(20)
++      visible: text.length > 0
++      horizontalAlignment: Text.AlignHCenter
++      textFormat: Text.PlainText
++      text: aod.notificationText
++      color: "#b0b0b0"
++      font.family: Style.font.family
++      font.pixelSize: Style.font.title
++      elide: Text.ElideRight
++    }
++  }
++}
+diff --git i/shell/plugins/lock/LockView.qml w/shell/plugins/lock/LockView.qml
+index 87af89b..6ebdbdc 100644
+--- i/shell/plugins/lock/LockView.qml
++++ w/shell/plugins/lock/LockView.qml
+@@ -41,6 +41,8 @@ Item {
+   property int wakeSerial: 0
+   property int blankSerial: 0
+   property bool displayDark: false
++  property bool aod: false
++  readonly property Item glanceItem: glance
+   // Double tap to wake: on a touch-only lock no touch on the dark screen
+   // wakes it; omamobile-doubletap recognises the double tap (and ignores it
+   // with the phone in a pocket, by proximity) and wakes the lock through
+@@ -589,5 +591,13 @@ Item {
+       lit: !root.displayDark
+       wakeSerial: root.wakeSerial
+     }
++
++    Loader {
++      objectName: "lockAod"
++      anchors.fill: parent
++      z: 100
++      active: root.aod
++      sourceComponent: LockAod { glance: root.glanceItem }
++    }
+   }
+ }
+diff --git i/shell/plugins/lock/Service.qml w/shell/plugins/lock/Service.qml
+index a7c9fa5..4e493ff 100644
+--- i/shell/plugins/lock/Service.qml
++++ w/shell/plugins/lock/Service.qml
+@@ -57,6 +57,9 @@ Item {
+   property int wakeSerial: 0
+   property int blankSerial: 0
+   property bool displayDark: false
++  // The always-on display: dark for touches, but the panel shows LockAod in its
++  // low-power mode (omamobile-aod) instead of being off.
++  property bool aod: false
+   // The wallpaper file's mtime and size. The lock caches its wallpaper by
+   // version, so a file overwritten in place must bump the version too.
+   property string backgroundSignature: ""
+@@ -261,6 +264,7 @@ Item {
+ 
+   function runWake() {
+     displayDark = false
++    aod = false
+     if (!wakeProcess.running) wakeProcess.running = true
+     if (lockRequested) armBlankTimer()
+     resumeFingerprint()
+@@ -360,10 +364,12 @@ Item {
+     if (!blankProcess.running) blankProcess.running = true
+   }
+ 
+-  function markDark() {
++  function markDark(alwaysOn) {
+     if (!lockRequested) return
+     blankSerial += 1
+     displayDark = true
++    // the power key's own "dark" comes after the display turned off: keep it
++    if (alwaysOn === true) aod = true
+   }
+ 
+   function submitPassword(value) {
+@@ -524,6 +530,7 @@ Item {
+         wakeSerial: root.wakeSerial
+         blankSerial: root.blankSerial
+         displayDark: root.displayDark
++        aod: root.aod
+         anchors.fill: parent
+         backgroundPath: root.backgroundPath
+         videoPosterPath: root.videoPosterPath
+@@ -933,6 +940,14 @@ Item {
+       return "ok"
+     }
+ 
++    // omamobile-aod, before it puts the panel into its low-power mode
++    function aod(): string {
++      if (!root.currentlyLocked() || !sessionLock.secure) return "unlocked"
++      root.markDark(true)
++      root.pauseFingerprint()
++      return "ok"
++    }
++
+     function isLocked(): string {
+       return root.currentlyLocked() ? "true" : "false"
+     }

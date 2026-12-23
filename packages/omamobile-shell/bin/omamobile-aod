@@ -1,0 +1,161 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# omamobile-aod: the always-on display. On a phone whose panel has a
+# self-refreshing low-power mode, the locked screen shows the time in that
+# mode instead of going off.
+#
+#   omarchy-toggle omamobile-aod        on or off (off by default)
+#
+#   omamobile-aod enter    instead of turning the display off: the lock shows
+#                          its always-on view and the panel goes to its
+#                          low-power mode. Fails, and changes nothing, when
+#                          the toggle is off, the panel has no such mode or
+#                          the lock isn't secure: turn the display off then.
+#   omamobile-aod leave    back to the mode the display had (nothing to do
+#                          when it isn't on)
+#   omamobile-aod active   exit 0 while it is on
+#   omamobile-aod check    while it is on, put the low-power mode back if
+#                          something else changed the mode, match the light in
+#                          the room and print how strongly to draw the text,
+#                          in percent (LockAod, once a minute)
+#   omamobile-aod usable   exit 0 if enter would get past the toggle and the panel
+#
+# The low-power mode is a DRM mode of its own at the rate the device package
+# names in /usr/share/omamobile/aod.conf (LOW_POWER_HZ=30 on the Pixel 8 Pro):
+# frames go out only when there is a new one and the panel refreshes itself
+# at 1 Hz. $XDG_RUNTIME_DIR/omamobile-aod holds the mode to go back to; while
+# it exists the power key and the double tap treat the screen as off.
+#
+# Brightness: LOW_POWER_BACKLIGHT in aod.conf is the backlight value that
+# gives the low-power mode's dim level; the user's own value comes back on
+# leave. It is kept in the state directory, since a phone turned off
+# meanwhile would otherwise start with the dim one.
+set -u
+
+conf=${OMAMOBILE_AOD_CONF:-/usr/share/omamobile/aod.conf}
+state=${XDG_RUNTIME_DIR:-/tmp}/omamobile-aod
+backlight=${XDG_STATE_HOME:-$HOME/.local/state}/omamobile/aod-backlight
+
+conf_number() { sed -n "s/^$1=\([0-9]\{1,5\}\)\$/\1/p" "$conf" 2>/dev/null | head -n 1; }
+low_power_hz() { conf_number LOW_POWER_HZ; }
+
+# The light in the room in lux, or nothing without a light sensor.
+lux() { omarchy-cmd-present omamobile-lux && timeout 6 omamobile-lux 3.5 2>/dev/null; }
+
+# Fits the panel's level and the text to the light: "dim" for the panel's dim
+# level or "full" for the user's own backlight, and the text's percentage.
+# Without a sensor: easy on the eyes in a dark room, still readable by day.
+light() {
+  local l
+  l=$(lux); l=${l%%.*}
+  if [[ ! $l =~ ^[0-9]{1,6}$ ]]; then echo dim 55
+  elif ((l < 3)); then echo dim 35
+  elif ((l < 30)); then echo dim 55
+  elif ((l < 300)); then echo dim 90
+  else echo full 90
+  fi
+}
+
+backlight_now() { brightnessctl -c backlight -m get 2>/dev/null | grep -xE '[0-9]+'; }
+backlight_set() { brightnessctl -c backlight -q set "$1" >/dev/null 2>&1; }
+
+# The user's own backlight value, noted once: a note left by a phone that was
+# turned off meanwhile is the right one.
+backlight_keep() {
+  local now
+  [[ ! -s $backlight ]] || return 0
+  now=$(backlight_now) && mkdir -p "${backlight%/*}" && echo "$now" >"$backlight"
+}
+
+backlight_back() {
+  local own
+  [[ -s $backlight ]] || return 0
+  own=$(<"$backlight")
+  [[ ! $own =~ ^[0-9]+$ ]] || backlight_set "$own" || return 0
+  rm -f "$backlight"
+}
+
+# Prints the text's percentage.
+fit_light() {
+  local level text low want
+  read -r level text < <(light)
+  low=$(conf_number LOW_POWER_BACKLIGHT)
+  if [[ -n $low ]] && backlight_keep; then
+    want=$(<"$backlight")
+    [[ $level == full ]] || ((want < low)) || want=$low
+    [[ $(backlight_now) == "$want" ]] || backlight_set "$want"
+  fi
+  echo "$text"
+}
+
+# The internal panel, as Hyprland reports it.
+panel() { hyprctl monitors -j 2>/dev/null | jq -ce '[.[] | select(.name | test("^(DSI|eDP|LVDS)-"))][0] // empty' 2>/dev/null; }
+
+# The low-power mode's exact token among the panel's modes ("1344x2992@30.00").
+low_power_mode() {
+  local hz
+  hz=$(low_power_hz); [[ -n $hz ]] || return 1
+  jq -re --arg hz "$hz" '[.availableModes[] | rtrimstr("Hz") | select((split("@")[1] | tonumber | round | tostring) == $hz)][0] // empty' <<<"$1" 2>/dev/null
+}
+
+set_mode() {  # $1: the panel's JSON, $2: the mode
+  local lua
+  lua=$(jq -r --arg mode "$2" '"hl.monitor({ output = \"\(.name)\", mode = \"\($mode)\", position = \"\(.x)x\(.y)\", scale = \(.scale), transform = \(.transform) })"' <<<"$1") || return 1
+  [[ $(hyprctl eval "$lua" 2>/dev/null) == ok ]]
+}
+
+usable() {
+  omarchy-toggle-enabled omamobile-aod || return 1
+  p=$(panel) && lp=$(low_power_mode "$p")
+}
+
+enter() {
+  local p lp now
+  if [[ -e $state ]]; then   # already on: only make sure the lock shows it
+    [[ $(omarchy-shell lock aod 2>/dev/null) == ok ]] && check >/dev/null
+    return
+  fi
+  usable || return 1
+  [[ $(omarchy-shell lock aod 2>/dev/null) == ok ]] || return 1
+  # the mode to come back to: the size as the panel lists it, the rate it runs
+  # at, or the fastest should it be in the low-power mode already
+  now=$(jq -r --arg lp "$lp" 'def rate: split("@")[1] | tonumber; .refreshRate as $r
+    | [.availableModes[] | rtrimstr("Hz") | select(split("@")[0] == ($lp | split("@")[0]) and . != $lp)]
+    | if ($r - ($lp | rate) | fabs) < 1 then max_by(rate) else min_by(rate - $r | fabs) end' <<<"$p")
+  jq -c --arg mode "$now" '{name, x, y, scale, transform, mode: $mode}' <<<"$p" >"$state" || return 1
+  [[ $(jq -r .dpmsStatus <<<"$p") == true ]] || hyprctl dispatch 'hl.dsp.dpms({ action = "enable" })' >/dev/null 2>&1
+  sleep 0.15   # the always-on view reaches the panel while frames still run freely
+  if ! set_mode "$p" "$lp"; then
+    rm -f "$state"
+    return 1
+  fi
+  # at a session's start another script may still be setting the display up
+  sleep 0.6; check >/dev/null
+}
+
+# The rate the panel runs at, rounded, against the low-power one.
+check() {
+  local p lp
+  [[ -e $state ]] || return 0
+  p=$(panel) && lp=$(low_power_mode "$p") || return 1
+  [[ $(jq -r '.refreshRate | round' <<<"$p") == "$(low_power_hz)" ]] || set_mode "$p" "$lp"
+  fit_light
+}
+
+leave() {
+  local s
+  [[ -e $state ]] || return 0
+  s=$(cat "$state"); rm -f "$state"
+  backlight_back
+  set_mode "$s" "$(jq -r .mode <<<"$s")"
+}
+
+exec 9>"$state.lock"
+case ${1:-} in
+  enter) flock 9; enter ;;
+  leave) flock 9; leave ;;
+  active) [[ -e $state ]] ;;
+  check) flock 9; check ;;
+  usable) usable ;;
+  *) sed -n '3,24s/^# \{0,1\}//p' "$0" >&2; exit 2 ;;
+esac

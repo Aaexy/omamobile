@@ -126,6 +126,12 @@ class DoubleTap:
         return False
 
 
+def aod_active():
+    """The always-on display is on (omamobile-aod): the panel is lit, in its
+    low-power mode, but a single touch does nothing and a double tap wakes."""
+    return os.path.exists(os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "omamobile-aod"))
+
+
 def dsi_dpms_paths(sysfs="/sys"):
     """Paths to internal DSI connectors' DRM dpms sysfs files."""
     return glob.glob(sysfs + "/class/drm/*-DSI-*/dpms")
@@ -135,6 +141,8 @@ def screen_dark(sysfs="/sys", paths=None):
     """Whether the panel is off: a DSI connector's DPMS isn't On (the state
     omamobile-sensor-proxy sends the AoC). With no DSI connector it can't
     tell, and says dark: the claim is then only made on touches."""
+    if aod_active():
+        return True
     states = []
     for path in (dsi_dpms_paths(sysfs) if paths is None else paths):
         try:
